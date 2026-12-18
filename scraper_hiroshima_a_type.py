@@ -42,7 +42,7 @@ import time
 import unicodedata
 import warnings
 from datetime import datetime
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import pandas as pd
@@ -104,7 +104,7 @@ OUTPUT_COLS = [
 
 SKIP_DOMAINS = [
     "shogaisha-shuro.com", "snabi.jp", "litalico", "knowbe.jp", "wam.go.jp", "kaigokensaku",
-    "minnanokaigo.com", "fukushi.info", "ecat.jp", "j-fukushi.net", "agata-navi.com", "shuroiko", "workit", "fukushi-navi", "carekuru", "kaigo-hikaku",
+    "minnanokaigo.com", "fukushi.info", "ecat.jp", "j-fukushi.net", "agata-navi.com", "kokotomo.com", "shuro-navi.jp", "shuroiko", "workit", "fukushi-navi", "carekuru", "kaigo-hikaku",
     "navitime.co.jp", "itp.ne.jp", "mapion.co.jp", "mapfan.com", "goo.ne.jp", "wikipedia.org",
     "google.com", "google.co.jp", "bing.com", "yahoo.co.jp", "yahoo.com",
     "jp.indeed.com", "indeed.com", "stanby.com", "job-medley.com", "hellowork", "houjin",
@@ -616,9 +616,11 @@ def merge(shuro: list[dict], snabi: list[dict], gmaps: list[dict]) -> list[dict]
         # 法人の代表番号を複数拠点で共有していることがあるため（清風会の各工場等）、
         # 電話番号一致は住所が同じか名称が包含関係の場合のみ同一とみなす
         for g in by_tel.get(tel, []) if tel else []:
-            gk, gak = name_core(g["名称"]), addr_key(g["所在地"])
-            if (ak and ak == gak) or not ak or not gak or (nk and gk and (nk in gk or gk in nk)):
-                return g
+            gak = addr_key(g["所在地"])
+            # 番地まで判明していて異なる住所は別拠点（「境総合サービス」と「境総合サービス 石岡事業所」等）
+            if ak and gak and ak != gak:
+                continue
+            return g
         cands = by_addr.get(ak, []) if ak else []
         for g in cands:  # 同一住所で名称が包含関係
             gk = name_core(g["名称"])
@@ -962,15 +964,23 @@ def find_facility_page(url: str, name: str, addr: str, tel: str, siblings: list[
         s = 0
         if tel_d and len(tel_d) >= 10 and tel_d in _digits(text):
             s += 3
-        if any(t in head for t in tokens):
+        head_hit = any(t in head for t in tokens)
+        if head_hit:
             s += 3
         elif any(t in text for t in tokens):
             s += 1
         if town and town in text:
             s += 1
         # 全事業所を並べた一覧ページは事業所ページとしない
-        if sum(1 for t in set(sib_tokens) if t in text) >= 2 and not any(t in head for t in tokens):
+        if sum(1 for t in set(sib_tokens) if t in text) >= 2 and not head_hit:
             s -= 3
+        # 事業所ページはタイトル・見出しに事業所名の固有部分があるものに限る
+        if not head_hit:
+            s = min(s, 3)
+        # 問い合わせ・キャンペーン・お知らせ・会社概要等のページは事業所ページとしない
+        if re.search(r"contact|inquiry|form|campaign|news|blog|topics|entry|archives|/post|recruit|saiyo|company|about|gaiyou|profile|"
+                     r"概要|会社|お問い合わせ|お知らせ|採用|令和|平成|年度|スコア|評価|公表|決算", unquote(urlparse(page_url).path + "?" + urlparse(page_url).query), re.I):
+            s = 0
         return s
 
     # 1階層目: 名称の固有部分・町名をリンク文字に含むもの、事業所案内系のリンク
@@ -1017,7 +1027,7 @@ async def enrich_facility_pages(groups: list[dict]) -> None:
     for g in groups:
         if g["公式サイトURL"]:
             dom.setdefault(urlparse(g["公式サイトURL"]).netloc, []).append(g)
-    cache: dict[str, list] = {} if os.environ.get("SITE_REFRESH") == "1" else (_cache("facility_pages_v2.json") or {})
+    cache: dict[str, list] = {} if os.environ.get("SITE_REFRESH") == "1" else (_cache("facility_pages_v4.json") or {})
     sem = asyncio.Semaphore(6)
     stats = {"target": 0, "found": 0, "form": 0}
     found_log: list[str] = []
@@ -1077,7 +1087,7 @@ async def enrich_facility_pages(groups: list[dict]) -> None:
         if form:
             g["問い合わせフォームURL"] = form
             stats["form"] += 1
-    _save_cache("facility_pages_v2.json", cache)
+    _save_cache("facility_pages_v4.json", cache)
     # 事業所ページに問い合わせフォームが無い場合は、同じ法人サイトの問い合わせフォームを使う
     dom_form: dict[str, str] = {}
     for g in groups:
