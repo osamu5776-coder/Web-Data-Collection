@@ -4,6 +4,9 @@
 （茨城県版 scraper_ibaraki_a_type.py と同じ手順。snabi.jp は使わない）
 
 データソース:
+  Phase 0 - WAM NET 障害福祉サービス等情報公表システムのオープンデータ（就労継続支援Ａ型の事業所一覧CSV、
+            最新の公表時点）から県内の事業所の 名称・所在地・電話番号・URL を取得。都道府県へ届け出られた
+            公表情報のため、名寄せでは最優先とする
   Phase 1 - 障がい者就労ナビ（shogaisha-shuro.com）新潟県 A型一覧を、検索フォームの市町村条件
             （m0〜m35）×「就労継続支援Ａ型」（t1）で市町村ごとに取得し、県全体の一覧（/?t1=1&k=）と
             件数を照合。各事業所の詳細ページから 名称・所在地・電話番号・Eメール（Cloudflare難読化を
@@ -194,10 +197,28 @@ def city_of(addr: str) -> str:
     return m.group(1) if m else ""
 
 
+def _kanji_num(k: str) -> str:
+    d = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    if "十" in k:
+        hi, _, lo = k.partition("十")
+        return str((d.get(hi, 1) if hi else 1) * 10 + (d.get(lo, 0) if lo else 0))
+    return str(d.get(k, k))
+
+
+def _street(ak: str) -> str:
+    """住所キーから市区町村名を除いた町名・番地の部分"""
+    m = re.match(r"^_?(?:" + "|".join(CITIES) + r")(.+)$", ak)
+    return m.group(1) if m else ""
+
+
 def addr_key(s: str) -> str:
     """名寄せ用の住所キー（市区町以降・番地まで）"""
-    a = norm_addr(s).replace(" ", "").replace(PREF, "")
+    # 空白は区切りとして残す（「13-20 2F」の 20 と 2F が「202」とつながらないように）
+    a = norm_addr(s).replace(PREF, "").strip().replace(" ", "_")
     a = re.sub(r"^(?:" + "|".join(GUN) + ")", "", a)
+    # 表記ゆれ: 「ヶ/ケ」、漢数字の丁目（「二丁目」→「2丁目」）
+    a = a.replace("ヶ", "ケ").replace("ヵ", "ケ")
+    a = re.sub(r"([一二三四五六七八九十]+)丁目", lambda m: _kanji_num(m.group(1)) + "丁目", a)
     a = re.sub(r"(\d+)丁目", r"\1-", a)
     a = re.sub(r"(\d+)番地?の?", r"\1-", a)
     a = re.sub(r"(\d+)号", r"\1", a)
@@ -211,7 +232,9 @@ def name_core(name: str) -> str:
     s = re.sub(r"[【\[(（][^】\])）]*[】\])）]", "", s)
     s = re.sub(r"障[が害]い?福祉サービス事業所|障害者多機能型事業所|多機能型事業所|特定非営利活動法人|NPO法人|社会福祉法人|一般社団法人|一般財団法人|合同会社|株式会社|有限会社|"
                r"就労継続支援\s*[AaＡ]\s*型(?:事業所)?|就労支援(?:事業所)?|A型(?:事業所)?|事業所", "", s)
-    s = re.sub(r"[\s・･\-‐ー「」『』!！]", "", s)
+    s = re.sub(r"[\s・･\-‐ー−–「」『』!！]", "", s)
+    # ひらがな→カタカナ（「ありがとう」と「アリガトウ」）
+    s = "".join(chr(ord(c) + 0x60) if "ぁ" <= c <= "ゖ" else c for c in s)
     return s.lower()
 
 
@@ -269,6 +292,80 @@ def _decode_cfemail(encoded: str) -> str:
         return bytes(int(encoded[i:i + 2], 16) ^ key for i in range(2, len(encoded), 2)).decode("utf-8")
     except Exception:
         return ""
+
+
+# ── Phase 0: WAM NET 障害福祉サービス等情報公表システム オープンデータ ──
+
+WAM_OPENDATA_PAGE = "https://www.wam.go.jp/content/wamnet/pcpub/top/sfkopendata/"
+# Googleマップのみの施設の判定用: WAM で A型以外（B型・就労移行支援）として届け出られている事業所の電話番号・住所
+WAM_NON_A: dict[str, set] = {"tel": set(), "addr": set()}
+
+
+def _wam_rows(service_re: str) -> tuple[list[dict], str]:
+    """WAM NET のオープンデータ（事業所一覧CSV）のうち、サービス名が service_re に合う最新ファイルの
+    県内の行を返す（data/wam/ にキャッシュ）。"""
+    try:
+        r = requests.get(WAM_OPENDATA_PAGE, headers=HEADERS, timeout=30)
+        r.encoding = r.apparent_encoding
+        soup = BeautifulSoup(r.text, "lxml")
+        links = [a["href"] for a in soup.find_all("a", href=True)
+                 if re.fullmatch(service_re, _nfkc(a.get_text(" ", strip=True))) and a["href"].endswith(".zip")]
+    except Exception as e:
+        logger.warning(f"WAM オープンデータのページ取得失敗: {e}")
+        links = []
+    if not links:
+        logger.warning(f"WAM オープンデータ: {service_re} のファイルが見つからない")
+        return [], ""
+    url = urljoin(WAM_OPENDATA_PAGE, sorted(links)[-1])  # sfkopendata_YYYYMM_NN.zip の最新
+    period = re.search(r"sfkopendata_(\d{6})_", url)
+    path = os.path.join("data", "wam", os.path.basename(url))
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        resp = requests.get(url, headers=HEADERS, timeout=60)
+        resp.raise_for_status()
+        with open(path, "wb") as f:
+            f.write(resp.content)
+    import csv
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        text = z.read(z.namelist()[0]).decode("utf-8-sig")
+    rows = []
+    for row in csv.DictReader(io.StringIO(text)):
+        addr = norm_addr((row.get("事業所住所（市区町村）") or "") + (row.get("事業所住所（番地以降）") or ""))
+        if addr.startswith(PREF):
+            row["_addr"] = addr
+            rows.append(row)
+    return rows, period.group(1) if period else "?"
+
+
+def fetch_wam() -> list[dict]:
+    """WAM NET のオープンデータ（就労継続支援Ａ型）から県内の事業所を取得する。
+    あわせて B型・就労移行支援の事業所の電話番号・住所を WAM_NON_A に読み込む。"""
+    rows, period = _wam_rows(r"就労継続支援\s*A型")
+    out = []
+    for row in rows:
+        web = (row.get("事業所URL") or "").strip() or (row.get("法人URL") or "").strip()
+        web = clean_url(web) if web.startswith("http") and not _is_skip(web) else ""
+        out.append({"src": "WAM", "name": re.sub(r"\s+", " ", _nfkc(row.get("事業所の名称", ""))),
+                    "addr": row["_addr"], "tel": format_phone(row.get("事業所電話番号", "")),
+                    "email": "", "web": web, "detail": "WAM"})
+    logger.info(f"Phase 0: WAM NET オープンデータ（{period}時点）{PREF} A型 {len(out)} 件"
+                f"（電話 {sum(1 for r in out if r['tel'])} / URL {sum(1 for r in out if r['web'])}）")
+    a_tels = {_digits(r["tel"]) for r in out}
+    n = 0
+    for label in (r"就労継続支援\s*B型", r"就労移行支援"):
+        others, _ = _wam_rows(label)
+        for row in others:
+            t = _digits(format_phone(row.get("事業所電話番号", "")))
+            if t and t not in a_tels:
+                WAM_NON_A["tel"].add(t)
+            ak = addr_key(row["_addr"])
+            if ak:
+                WAM_NON_A["addr"].add(ak)
+            n += 1
+    WAM_NON_A["addr"] -= {addr_key(r["addr"]) for r in out}  # A型と同じ住所（多機能型）は除外対象にしない
+    logger.info(f"Phase 0: WAM NET B型・就労移行支援 {n} 件（Googleマップのみの施設の判定に使用）")
+    return out
 
 
 # ── Phase 1: 障がい者就労ナビ ─────────────────────────────
@@ -594,7 +691,8 @@ ATYPE_RE = re.compile(r"[AＡ]\s*型|雇用型")
 
 def _atype_in_head(html: str) -> bool:
     soup = BeautifulSoup(html, "lxml")
-    head = _title(html) + " " + " ".join(h.get_text(" ") for h in soup.find_all(["h1", "h2", "h3"])[:15])
+    # <title> は法人全体のSEO用キーワード（「就労継続支援A型・B型」等）のことが多いため見出しのみで判定する
+    head = " ".join(h.get_text(" ") for h in soup.find_all(["h1", "h2", "h3"])[:15])
     return bool(ATYPE_RE.search(_nfkc(head)))
 
 
@@ -635,8 +733,15 @@ def merge(shuro: list[dict], snabi: list[dict], gmaps: list[dict]) -> list[dict]
         # 電話番号一致は住所が同じか名称が包含関係の場合のみ同一とみなす
         for g in by_tel.get(tel, []) if tel else []:
             gak = addr_key(g["所在地"])
-            # 番地まで判明していて異なる住所は別拠点（「境総合サービス」と「境総合サービス 石岡事業所」等）
-            if ak and gak and ak != gak:
+            # 番地まで判明していて異なる住所は別拠点（「境総合サービス」と「境総合サービス 石岡事業所」等）。
+            # ただし枝番の有無だけの違い（「姥賀町579」と「姥賀町579-5」）は同一とみなす
+            if ak and gak and ak != gak and not (ak.startswith(gak + "-") or gak.startswith(ak + "-")):
+                # 市区町村名だけが異なる（届出の市区町村の誤り等）場合は、町名以降が一致すれば同一とみなす
+                if _street(ak) and _street(ak) == _street(gak):
+                    return g
+                # Googleマップの施設は電話番号＋市区町村の一致で既存の事業所の補完に使う（新規追加はしない）
+                if r["src"] == "Googleマップ" and city_of(r["addr"]) and city_of(r["addr"]) == city_of(g["所在地"]):
+                    return g
                 continue
             return g
         cands = by_addr.get(ak, []) if ak else []
@@ -652,7 +757,7 @@ def merge(shuro: list[dict], snabi: list[dict], gmaps: list[dict]) -> list[dict]
             # 同名の別事業所（チェーン）を誤って統合しないよう市区町の一致も要求
             if _region_ok(g["所在地"], r["addr"]):
                 return g
-        if r["src"] != "障がい者就労ナビ" and len(nk) >= 3:
+        if r["src"] != "WAM" and len(nk) >= 3:
             # snabi・Googleマップの事業所名は表記が短い・異なる（「self-A・広島海五日市」と
             # 「self-A・広島海 五日市 A」、「障がい」と「障害」等）ため、名称の包含関係で照合する。
             # 住所が分かる場合は市区町（郡）の一致も要求し、住所の番地が両方判明して異なるものは別拠点とする
@@ -690,6 +795,10 @@ def merge(shuro: list[dict], snabi: list[dict], gmaps: list[dict]) -> list[dict]
             # 住所非公開の事業所は Googleマップ等で判明した住所に置き換える
             if r["addr"] and (not g["所在地"] or ("詳細住所非公開" in g["所在地"] and "詳細住所非公開" not in r["addr"])):
                 g["所在地"] = r["addr"]
+        # 障がい者就労ナビの掲載メールアドレスは、WAM の事業所と統合された場合も引き継ぐ
+        if r.get("email") and not g["_src_email"]:
+            g["_src_email"] = r["email"]
+            g["メールアドレス"] = g["メールアドレス"] or r["email"]
         raw = r.get("raw_web", "")
         if "instagram.com" in raw and not g["インスタURL"]:
             g["インスタURL"] = raw.split("?")[0].rstrip("/")
@@ -699,8 +808,18 @@ def merge(shuro: list[dict], snabi: list[dict], gmaps: list[dict]) -> list[dict]
         _index(g, r)
         return g
 
+    # WAM（都道府県へ届け出られた公表情報）→ 障がい者就労ナビ の順に入れて名称・所在地・電話番号を優先
+    n_wam = sum(1 for r in shuro if r["src"] == "WAM")
+    shuro_added = []
     for r in shuro:
+        before = len(groups)
         _add(r)
+        if r["src"] != "WAM" and len(groups) > before:
+            shuro_added.append(r["name"])
+    if n_wam:
+        logger.info(f"Phase 3: WAM {n_wam} 件 / 障がい者就労ナビのみ（WAM未掲載）{len(shuro_added)} 件 {shuro_added}")
+        wam_only = [g["名称"] for g in groups if g["_src"] == {"WAM"}]
+        logger.info(f"  WAMのみ（障がい者就労ナビ未掲載）{len(wam_only)} 件 {wam_only}")
     n_shuro = len(groups)
     sn_added = []
     for r in snabi:
@@ -718,6 +837,10 @@ def merge(shuro: list[dict], snabi: list[dict], gmaps: list[dict]) -> list[dict]
     for r in in_pref:
         if _add(r, create=False) is not None:
             gm_matched += 1
+            continue
+        # WAM で B型・就労移行支援として届け出られている事業所（電話番号・住所が一致）は A型ではない
+        if _digits(r["tel"]) in WAM_NON_A["tel"] or (addr_key(r["addr"]) and addr_key(r["addr"]) in WAM_NON_A["addr"]):
+            gm_rej.append(f"{r['name']}（WAM でB型・就労移行支援）")
             continue
         text = r["name"] + " " + r.get("category", "")
         if re.search(r"[BＢ]\s*型|移行|放課後|デイサービス|グループホーム|相談支援|生活介護", r["name"]) \
@@ -996,7 +1119,7 @@ def find_facility_page(url: str, name: str, addr: str, tel: str, siblings: list[
         if not head_hit:
             s = min(s, 3)
         # 問い合わせ・キャンペーン・お知らせ・会社概要等のページは事業所ページとしない
-        if re.search(r"contact|inquiry|form|campaign|news|blog|topics|entry|archives|/post|recruit|saiyo|company|about|gaiyou|profile|"
+        if re.search(r"contact|inquiry|form|campaign|news|blog|topics|entry|archives|/post|press|release|recruit|saiyo|company|about|gaiyou|profile|"
                      r"概要|会社|お問い合わせ|お知らせ|採用|令和|平成|年度|スコア|評価|公表|決算", unquote(urlparse(page_url).path + "?" + urlparse(page_url).query), re.I):
             s = 0
         return s
@@ -1045,7 +1168,7 @@ async def enrich_facility_pages(groups: list[dict]) -> None:
     for g in groups:
         if g["公式サイトURL"]:
             dom.setdefault(urlparse(g["公式サイトURL"]).netloc, []).append(g)
-    cache: dict[str, list] = {} if os.environ.get("SITE_REFRESH") == "1" else (_cache("facility_pages_v4.json") or {})
+    cache: dict[str, list] = {} if os.environ.get("SITE_REFRESH") == "1" else (_cache("facility_pages_v5.json") or {})
     sem = asyncio.Semaphore(6)
     stats = {"target": 0, "found": 0, "form": 0}
     found_log: list[str] = []
@@ -1105,7 +1228,7 @@ async def enrich_facility_pages(groups: list[dict]) -> None:
         if form:
             g["問い合わせフォームURL"] = form
             stats["form"] += 1
-    _save_cache("facility_pages_v4.json", cache)
+    _save_cache("facility_pages_v5.json", cache)
     # 事業所ページに問い合わせフォームが無い場合は、同じ法人サイトの問い合わせフォームを使う
     dom_form: dict[str, str] = {}
     for g in groups:
@@ -1135,9 +1258,10 @@ async def main() -> None:
     start = datetime.now()
 
     # 障がい者就労ナビ（逐次・待機あり）と Googleマップ（ブラウザ）を並行して取得
-    shuro, gmaps = await asyncio.gather(asyncio.to_thread(fetch_shuro), fetch_gmaps())
+    wam, shuro, gmaps = await asyncio.gather(
+        asyncio.to_thread(fetch_wam), asyncio.to_thread(fetch_shuro), fetch_gmaps())
     snabi: list[dict] = []
-    groups = merge(shuro, snabi, gmaps)
+    groups = merge(wam + shuro, snabi, gmaps)
 
     logger.info("Phase 4: 公式サイトからメール・インスタ・問い合わせフォームを取得")
     await enrich_all(groups)
